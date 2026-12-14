@@ -81,7 +81,8 @@ SlashCmdList.LOREWALKERQOL = function(message)
     local command, value = (message or ""):match("^%s*(%S*)%s*(.-)%s*$")
     command = (command or ""):lower()
     local settings = addon.GetSpokenPresentationSettings()
-    local presentation = addon.Compat and addon.Compat.SpokenGossipPresentation
+    -- Integration modules share the flat addon.Compat namespace; they are not nested by name.
+    local presentation = addon.Compat
 
     if command == "lock" then
         settings.movementLocked = ParseSetting(value, settings.movementLocked)
@@ -90,7 +91,18 @@ SlashCmdList.LOREWALKERQOL = function(message)
         end
         print("Lorewalker QoL: movimiento de la ventana "
             .. (settings.movementLocked and "bloqueado." or "desbloqueado."))
+    elseif command == "paging" then
+        if value == "status" then
+            local enabled = presentation and presentation.IsPagingDebugEnabled
+                and presentation.IsPagingDebugEnabled()
+            print("Lorewalker QoL: diagnóstico de paginación "
+                .. (enabled and "activado." or "desactivado."))
+        elseif presentation and presentation.SetPagingDebug then
+            presentation.SetPagingDebug(ParseSetting(value, presentation.IsPagingDebugEnabled()))
+        else
+            print("Lorewalker QoL: integración con Spoken no inicializada.")
+        end
     else
-        print("Comando disponible: /lwq lock [on|off]")
+        print("Comandos: /lwq lock [on|off], /lwq paging [on|off|status]")
     end
 end

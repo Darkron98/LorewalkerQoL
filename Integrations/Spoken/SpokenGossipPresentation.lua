@@ -88,6 +88,8 @@ local transcriptHasPortrait
 local pendingPage
 local textFade
 local manualPageOverride
+local pagingDebug = false
+local debugLastTarget
 local missingClipSince
 local ReleasePortrait
 local RestoreSpokenWindow
@@ -101,6 +103,19 @@ local StoreGossipContext
 local spokenFrameSuppressed = false
 local suppressedPlayerFrames = {}
 local hookedSpokenFrames = setmetatable({}, { __mode = "k" })
+
+local function PagingDebug(message, ...)
+    if not pagingDebug then return end
+    local detail = select("#", ...) > 0 and string.format(message, ...) or message
+    print("Lorewalker QoL paging: " .. detail)
+end
+
+local function PagingDebugText(text)
+    if not pagingDebug then return "" end
+    text = tostring(text or ""):gsub("[\r\n]+", " "):gsub("%s+", " ")
+    if #text > 100 then text = text:sub(1, 97) .. "..." end
+    return text
+end
 
 local function IsAddonLoaded(name)
     if _G.C_AddOns and _G.C_AddOns.IsAddOnLoaded then
@@ -1456,30 +1471,51 @@ local function SplitMissionTranscriptPages(text)
     return #pages > 1 and pages or { text }
 end
 
+local function CaptionMatchKey(text)
+    -- Spoken intentionally does not expose WordMarks.Key through its public API.
+    -- Keep the same comparison rule locally: lowercase, strip punctuation, ignore markup.
+    if type(text) ~= "string" or string.find(text, "|", 1, true) then return nil end
+    local key = string.gsub(string.lower(text), "%p", "")
+    return key ~= "" and key or nil
+end
+
 local function BuildTranscriptBoundaries(pages, captionWords)
-    if not (spoken and type(spoken.WordMarks) == "function") then return nil end
-    local ok, marks = pcall(spoken.WordMarks, spoken)
-    if not (ok and type(marks) == "table" and type(marks.Key) == "function") then return nil end
+    PagingDebug("building %d page boundaries from %d caption words", #pages, #(captionWords or {}))
+    if not (spoken and type(spoken.SplitCaption) == "function") then
+        PagingDebug("FAILED: Spoken:SplitCaption is unavailable")
+        return nil
+    end
 
     local captionKeys = {}
     for index, word in ipairs(captionWords or {}) do
-        local key = marks.Key(word.text)
+        local key = CaptionMatchKey(word.text)
         if key then captionKeys[#captionKeys + 1] = { key = key, wordIndex = index } end
     end
 
     local boundaries, previousEnd = {}, 0
     for page = 1, #pages - 1 do
         local splitOK, words = pcall(spoken.SplitCaption, spoken, pages[page])
-        if not (splitOK and type(words) == "table") then return nil end
+        if not (splitOK and type(words) == "table") then
+            PagingDebug("FAILED: page %d could not be split (%s)", page, tostring(words))
+            return nil
+        end
         local keys = {}
         for _, word in ipairs(words) do
-            local key = marks.Key(word.text)
+            local key = CaptionMatchKey(word.text)
             if key then keys[#keys + 1] = key end
         end
-        if #keys < MIN_PAGE_ANCHOR_WORDS then return nil end
+        if #keys < MIN_PAGE_ANCHOR_WORDS then
+            PagingDebug("FAILED: page %d has only %d matchable words; text='%s'",
+                page, #keys, PagingDebugText(pages[page]))
+            return nil
+        end
 
-        local endIndex
+        local endIndex, matchedLength, attempts = nil, nil, {}
         for anchorLength = MIN_PAGE_ANCHOR_WORDS, math.min(8, #keys) do
+            local anchor = {}
+            for offset = #keys - anchorLength + 1, #keys do
+                anchor[#anchor + 1] = keys[offset]
+            end
             local count, foundEnd = 0, nil
             for start = 1, #captionKeys - anchorLength + 1 do
                 local matches = true
@@ -1496,20 +1532,31 @@ local function BuildTranscriptBoundaries(pages, captionWords)
                     if count > 1 then break end
                 end
             end
+            attempts[#attempts + 1] = anchorLength .. "[" .. table.concat(anchor, " ") .. "]:" .. count
             if count == 1 then
                 endIndex = foundEnd
+                matchedLength = anchorLength
+                attempts.matchedAnchor = table.concat(anchor, " ")
                 break
             end
         end
-        if not endIndex then return nil end
+        if not endIndex then
+            PagingDebug("FAILED: page %d boundary after '%s'; anchor match counts [%s], previousEnd=%d",
+                page, PagingDebugText(pages[page]), table.concat(attempts, ","), previousEnd)
+            return nil
+        end
         boundaries[page] = endIndex
+        PagingDebug("boundary %d -> caption word %d (unique %d-word suffix '%s')",
+            page, endIndex, matchedLength, attempts.matchedAnchor)
         previousEnd = endIndex
     end
+    PagingDebug("SUCCESS: %d boundaries built", #boundaries)
     return boundaries
 end
 
 local function SetTranscriptPage(page)
     if not (transcriptPages and transcriptPages[page] and page ~= transcriptPage) then return end
+    PagingDebug("applying page %d (was %d)", page, transcriptPage)
     pendingPage = nil
     if transcriptPage == 0 or not (panel and panel.IsShown and panel:IsShown()) then
         transcriptPage = page
@@ -1564,6 +1611,7 @@ ChangePageBy = function(offset)
     local current = textFade and textFade.phase == "out" and textFade.target or transcriptPage
     local target = math.max(1, math.min(#transcriptPages, current + offset))
     if target == transcriptPage then return end
+    PagingDebug("manual navigation requested page %d", target)
     manualPageOverride = true
     SetTranscriptPage(target)
 end
@@ -1584,6 +1632,7 @@ local function UpdateTranscriptPaging()
         transcriptBoundaries = BuildTranscriptBoundaries(transcriptPages, caption.words) or false
         if transcriptBoundaries == false then
             -- Keep manual page navigation available when word matching is ambiguous.
+            PagingDebug("automatic paging disabled for this clip; manual controls remain available")
             UpdatePageControls()
             return
         end
@@ -1596,6 +1645,11 @@ local function UpdateTranscriptPaging()
         else
             break
         end
+    end
+    if debugLastTarget ~= target then
+        debugLastTarget = target
+        PagingDebug("caption activeWord=%d; current page=%d; automatic target=%d",
+            caption.activeWord, transcriptPage, target)
     end
     if target == transcriptPage then
         pendingPage = nil
@@ -1743,6 +1797,7 @@ local function RenderClip(clip, sourceDialog)
     transcriptPages = isPlace and SplitTranscriptPages(transcript) or SplitMissionTranscriptPages(transcript)
     transcriptBoundaries = nil
     transcriptPage = 1
+    debugLastTarget = nil
     pendingPage = nil
     textFade = nil
     manualPageOverride = false
@@ -1751,6 +1806,8 @@ local function RenderClip(clip, sourceDialog)
     transcriptHasPicture = hasPicture
     transcriptHasPortrait = hasNpcHeader
     textBox:SetText(transcriptPages[1] or transcript)
+    PagingDebug("rendered source=%s with %d pages; first='%s'",
+        tostring(sourceKey), #transcriptPages, PagingDebugText(transcriptPages[1]))
     LayoutBody(mode, hasPicture, hasNpcHeader)
     if playButton then playButton:Show() end
     if skipButton then skipButton:Show() end
@@ -2263,6 +2320,26 @@ function compat.InitializeSpokenGossipPresentation()
         spokenAudioChangedHandle = spoken:RegisterCallback("AUDIO_CHANGED", OnSpokenAudioChanged)
     end
     return true
+end
+
+function compat.SetPagingDebug(enabled)
+    pagingDebug = enabled and true or false
+    debugLastTarget = nil
+    if pagingDebug then
+        print("Lorewalker QoL: diagnóstico de paginación activado; repite el diálogo sin usar las flechas.")
+        -- Allow turning diagnostics on after a clip has started to rebuild and report its boundaries.
+        if transcriptClip and transcriptClip == activeClip then
+            transcriptBoundaries = nil
+            UpdateTranscriptPaging()
+        end
+    else
+        print("Lorewalker QoL: diagnóstico de paginación desactivado.")
+    end
+    return pagingDebug
+end
+
+function compat.IsPagingDebugEnabled()
+    return pagingDebug
 end
 
 function compat.SetMovementLocked(locked)

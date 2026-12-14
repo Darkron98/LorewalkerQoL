@@ -30,14 +30,21 @@ local function SafeText(value)
     return value
 end
 
+local function CaptionKey(text)
+    -- Spoken does not expose WordMarks.Key; mirror its public comparison rule locally.
+    if type(text) ~= "string" or string.find(text, "|", 1, true) then return nil end
+    local key = string.gsub(string.lower(text), "%p", "")
+    return key ~= "" and key or nil
+end
+
 local function NormalizeText(value)
     value = SafeText(value)
     if not value then return "" end
     local ok, words = pcall(spoken.SplitCaption, spoken, value)
     if not (ok and type(words) == "table") then return "" end
-    local keys, marks = {}, spoken:WordMarks()
+    local keys = {}
     for _, word in ipairs(words) do
-        local key = type(word) == "table" and marks.Key(word.text)
+        local key = type(word) == "table" and CaptionKey(word.text)
         if key then keys[#keys + 1] = key end
     end
     return table.concat(keys, " ")
@@ -134,9 +141,9 @@ end
 local function FindSpan(text, captionWords)
     local ok, targetWords = pcall(spoken.SplitCaption, spoken, text)
     if not (ok and type(targetWords) == "table" and type(captionWords) == "table") then return nil end
-    local marks, target = spoken:WordMarks(), {}
+    local target = {}
     for _, word in ipairs(targetWords) do
-        local key = type(word) == "table" and marks.Key(word.text)
+        local key = type(word) == "table" and CaptionKey(word.text)
         if key then target[#target + 1] = key end
     end
     if #target == 0 then return nil end
@@ -144,13 +151,13 @@ local function FindSpan(text, captionWords)
     local bestStart, bestEnd, bestFound
     for start = 1, #captionWords do
         local first = captionWords[start]
-        if type(first) == "table" and marks.Key(first.text) == target[1] then
+        if type(first) == "table" and CaptionKey(first.text) == target[1] then
             local cursor, found, lastTarget = start, 1, 1
             for targetIndex = 2, #target do
                 local limit = math.min(#captionWords, cursor + LOOKAHEAD)
                 for index = cursor + 1, limit do
                     local candidate = captionWords[index]
-                    if type(candidate) == "table" and marks.Key(candidate.text) == target[targetIndex] then
+                    if type(candidate) == "table" and CaptionKey(candidate.text) == target[targetIndex] then
                         cursor, found, lastTarget = index, found + 1, targetIndex
                         break
                     end

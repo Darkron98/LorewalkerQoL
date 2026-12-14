@@ -183,20 +183,23 @@ end
 
 -- Match the two text transformations Lorewalker applies to immersive/story dialogue:
 -- angle brackets are removed and an ASCII ellipsis becomes the Unicode ellipsis.
-local function MatchKey(text, marks)
+local function MatchKey(text)
     if type(text) ~= "string" then return nil end
     local normalized = text:gsub("[<>]", ""):gsub("%.%.%.", "…")
-    return marks.Key(normalized)
+    -- Spoken intentionally keeps WordMarks.Key private; mirror its public comparison rule here.
+    if string.find(normalized, "|", 1, true) then return nil end
+    local key = string.gsub(string.lower(normalized), "%p", "")
+    return key ~= "" and key or nil
 end
 
-local function PageAnchor(text, marks, splitCaption)
+local function PageAnchor(text, splitCaption)
     if type(text) ~= "string" then return nil end
     local words = splitCaption(text)
     if type(words) ~= "table" then return nil end
 
     local keys = {}
     for _, word in ipairs(words) do
-        local key = MatchKey(word.text, marks)
+        local key = MatchKey(word.text)
         if key then keys[#keys + 1] = key end
     end
     if #keys < MIN_ANCHOR_WORDS then return nil end
@@ -205,16 +208,16 @@ end
 
 -- Each boundary tries progressively longer suffixes of the Lorewalker paragraph. The first
 -- unique, in-order match wins; ambiguous or out-of-order anchors disable syncing rather than guess.
-local function BuildBoundaries(messages, captionWords, marks, splitCaption)
+local function BuildBoundaries(messages, captionWords, splitCaption)
     local captionKeys = {}
     for index, word in ipairs(captionWords) do
-        local key = MatchKey(word.text, marks)
+        local key = MatchKey(word.text)
         if key then captionKeys[#captionKeys + 1] = { key = key, wordIndex = index } end
     end
 
     local result, previousEnd = {}, 0
     for page = 1, #messages - 1 do
-        local paragraphKeys = PageAnchor(messages[page] and messages[page].text, marks, splitCaption)
+        local paragraphKeys = PageAnchor(messages[page] and messages[page].text, splitCaption)
         if not paragraphKeys then return nil end
 
         local endIndex
@@ -251,14 +254,14 @@ local function BuildBoundaries(messages, captionWords, marks, splitCaption)
     return result
 end
 
-local function GetTextKeys(text, marks, splitCaption)
+local function GetTextKeys(text, splitCaption)
     if type(text) ~= "string" then return nil end
     local ok, words = pcall(splitCaption, text)
     if not ok or type(words) ~= "table" then return nil end
 
     local keys = {}
     for _, word in ipairs(words) do
-        local key = MatchKey(word.text, marks)
+        local key = MatchKey(word.text)
         if key then keys[#keys + 1] = key end
     end
     return keys
@@ -267,11 +270,11 @@ end
 -- A single immersive message has no page boundary to align. Confirm its complete source text
 -- against Spoken's original clip text, then use the clip's caption word timings for the whole page.
 -- This also covers a paraphrased present.transcript: the caption still belongs to this clip.
-local function BuildSingleMessageAlignment(messages, clipText, marks, splitCaption)
+local function BuildSingleMessageAlignment(messages, clipText, splitCaption)
     if type(messages) ~= "table" or #messages ~= 1 then return nil end
 
-    local messageKeys = GetTextKeys(messages[1] and messages[1].text, marks, splitCaption)
-    local clipKeys = GetTextKeys(clipText, marks, splitCaption)
+    local messageKeys = GetTextKeys(messages[1] and messages[1].text, splitCaption)
+    local clipKeys = GetTextKeys(clipText, splitCaption)
     if not messageKeys or not clipKeys or #messageKeys < MIN_ANCHOR_WORDS
         or #messageKeys ~= #clipKeys then
         return nil
@@ -287,18 +290,18 @@ end
 -- If Spoken's timed transcript is a paraphrase, use its sentence ends only when the
 -- untimed clip text exactly confirms Lorewalker's page content and order. Proportional
 -- positions then map each page break to the nearest sentence end, with a strict tolerance.
-local function BuildSourceTextBoundaries(messages, clipText, captionWords, marks, splitCaption)
+local function BuildSourceTextBoundaries(messages, clipText, captionWords, splitCaption)
     if type(messages) ~= "table" or #messages < MIN_PARAGRAPHS then return nil end
 
     local pageWordCounts, sourceKeys = {}, {}
     for page = 1, #messages do
-        local keys = GetTextKeys(messages[page] and messages[page].text, marks, splitCaption)
+        local keys = GetTextKeys(messages[page] and messages[page].text, splitCaption)
         if not keys or #keys == 0 then return nil end
         pageWordCounts[page] = #keys
         for _, key in ipairs(keys) do sourceKeys[#sourceKeys + 1] = key end
     end
 
-    local clipKeys = GetTextKeys(clipText, marks, splitCaption)
+    local clipKeys = GetTextKeys(clipText, splitCaption)
     if not clipKeys or #clipKeys ~= #sourceKeys then return nil end
     for index, key in ipairs(sourceKeys) do
         if clipKeys[index] ~= key then return nil end
@@ -306,7 +309,7 @@ local function BuildSourceTextBoundaries(messages, clipText, captionWords, marks
 
     local captionKeys, sentenceEnds = {}, {}
     for index, word in ipairs(captionWords or {}) do
-        local key = MatchKey(word.text, marks)
+        local key = MatchKey(word.text)
         if key then
             captionKeys[#captionKeys + 1] = index
             local wordText = (word.text or ""):gsub("[<>]", ""):gsub("%.%.%.", "…")
@@ -401,7 +404,7 @@ local function Follow(_, delta)
 
     local spoken = _G.Spoken
     if type(spoken) ~= "table" or type(spoken.GetCaption) ~= "function"
-        or type(spoken.WordMarks) ~= "function" or type(spoken.SplitCaption) ~= "function" then
+        or type(spoken.SplitCaption) ~= "function" then
         ClearSync()
         return
     end
@@ -415,19 +418,14 @@ local function Follow(_, delta)
 
     -- Rebuild alignment only when Spoken's clip or Lorewalker's displayed text changes.
     if caption.clip ~= clip or bubble.sourceText ~= sourceText or bubble.messages ~= messagesRef then
-        local marks = spoken:WordMarks()
-        if type(marks) ~= "table" or type(marks.Key) ~= "function" then
-            ClearSync()
-            return
-        end
         local splitCaption = function(text) return spoken:SplitCaption(text) end
         if #bubble.messages == 1 then
             boundaries = BuildSingleMessageAlignment(
-                bubble.messages, caption.clip.text, marks, splitCaption)
+                bubble.messages, caption.clip.text, splitCaption)
         else
-            boundaries = BuildBoundaries(bubble.messages, caption.words, marks, splitCaption)
+            boundaries = BuildBoundaries(bubble.messages, caption.words, splitCaption)
                 or BuildSourceTextBoundaries(
-                    bubble.messages, caption.clip.text, caption.words, marks, splitCaption)
+                    bubble.messages, caption.clip.text, caption.words, splitCaption)
         end
         clip = boundaries and caption.clip or nil
         sourceText = boundaries and bubble.sourceText or nil

@@ -356,6 +356,17 @@ local function BuildSourceTextBoundaries(messages, clipText, captionWords, split
     return boundaries
 end
 
+-- Shared by Story Mode's adapter so both Lorewalker presentations use the same
+-- conservative word alignment and source-text fallback rules.
+function compat.BuildSpokenMessageBoundaries(messages, clipText, captionWords, splitCaption)
+    if type(messages) ~= "table" or type(splitCaption) ~= "function" then return nil end
+    if #messages == 1 then
+        return BuildSingleMessageAlignment(messages, clipText, splitCaption)
+    end
+    return BuildBoundaries(messages, captionWords, splitCaption)
+        or BuildSourceTextBoundaries(messages, clipText, captionWords, splitCaption)
+end
+
 local function SetPage(target)
     if target == bubble.messageIndex or target < 1 or target > #bubble.messages then return end
     bubble.isFinished = false
